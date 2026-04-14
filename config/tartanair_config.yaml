@@ -1,0 +1,89 @@
+# ==============================================================================
+# TartanAir V1 Configuration for EEE515 Final Project
+# ==============================================================================
+# Camera intrinsics, environment list, and experiment parameters. ==============================================================================
+
+dataset:
+  name: "TartanAir V1"
+  root: "data/tartanair"
+  version: "v1"
+  frame_rate: 10  # Hz
+
+camera:
+  model: "pinhole"
+  # These are documented TartanAir values. VERIFY against actual images.
+  width: 640
+  height: 480      
+  fx: 320.0
+  fy: 320.0
+  cx: 320.0
+  cy: 240.0          
+  distortion: [0, 0, 0, 0]  # no distortion (simulation)
+  stereo_baseline: 0.25     # meters (not used for monocular, but good to record)
+
+  # Intrinsic matrix K (3x3)
+  # [[fx,  0, cx],
+  #  [ 0, fy, cy],
+  #  [ 0,  0,  1]]
+
+pose:
+  # TartanAir V1 pose convention
+  frame: "NED"              # x=forward, y=right, z=down
+  format: "tx ty tz qx qy qz qw"
+  quaternion_convention: "Hamilton"  # scalar-last (qx qy qz qw)
+
+environments:
+  # Primary environments for the project
+  primary:
+    - name: "hospital"
+      type: "indoor_structured"
+      purpose: "SELM-SLAM3 comparison baseline"
+      difficulties: ["Easy", "Hard"]
+
+    - name: "office"
+      type: "indoor_office"
+      purpose: "Generalization (different geometry/texture)"
+      difficulties: ["Easy", "Hard"]
+
+  # Degradation environments
+  degradation:
+    - name: "abandonedfactory"
+      type: "outdoor_industrial"
+      purpose: "Daytime baseline for night comparison"
+      difficulties: ["Easy", "Hard"]
+
+    - name: "abandonedfactory_night"
+      type: "outdoor_industrial_night"
+      purpose: "Built-in degradation (low light)"
+      difficulties: ["Easy", "Hard"]
+
+  # Future expansion (download later if time permits)
+  # optional:
+  #   - "neighborhood"          # outdoor suburban
+  #   - "seasonsforest"         # forest baseline
+  #   - "seasonsforest_winter"  # seasonal degradation
+  #   - "japanesealley"         # narrow urban
+
+experiment:
+  # Evaluation
+  ate_alignment: "sim3"     # Use evo with Sim(3) alignment for monocular
+  ate_package: "evo"        # pip install evo
+
+  # Degradation sweeps (Track 2 - synthetic)
+  blur_sigma_range: [0.0, 5.0]
+  blur_sigma_step: 0.5
+  noise_sigma_range: [0.0, 50.0]
+  noise_sigma_step: 5.0
+  brightness_scale_range: [0.1, 1.0]
+  brightness_scale_step: 0.1
+
+  # Confidence signals
+  spatial_entropy_grid: [4, 4]   # 4x4 grid for match distribution entropy
+  temporal_window: 5             # frames for rolling pose stats
+
+  # Failure detection (hysteresis)
+  hysteresis:
+    enter_threshold: null        # TBD from experiments
+    exit_threshold: null         # TBD (must be > enter_threshold)
+    enter_consecutive: 3         # frames below threshold to trigger
+    exit_consecutive: 5          # frames above threshold to recover
