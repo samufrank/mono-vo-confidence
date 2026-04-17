@@ -2,8 +2,9 @@
 data/
 tartanair_tools/
 
-# --- Results (regenerable) ---
+# --- Results and analysis (regenerable) ---
 results/
+analysis/
 
 # --- Experiment logs ---
 logs/

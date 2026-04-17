@@ -30,7 +30,7 @@ from scipy.spatial.transform import Rotation
 
 # Deterministic RANSAC — same results every run
 cv2.setRNGSeed(42)
-
+cv2.setNumThreads(1)  # Force single-threaded for deterministic RANSAC
 
 # === TartanAir Intrinsics (640x480, fixed across all sequences) ===
 K = np.array([
@@ -40,6 +40,119 @@ K = np.array([
 ])
 FOCAL = 320.0
 PP = (320.0, 240.0)
+
+
+# === Image Corruption Module ===
+#
+# Parameter conventions follow ImageNet-C (Hendrycks & Dietterich, ICLR 2019)
+# wherever sensible — same corruption names, same severity tables, same
+# [0,1] float intermediate representation.
+#
+# Deviations from ImageNet-C are explicit:
+#   * brightness: we DARKEN (multiplicative factor < 1), not brighten.
+#     Low-light is the VO-relevant failure mode. ImageNet-C's brightness
+#     adds to HSV-V; ours multiplies linear intensity. Severity table
+#     is ours, not IN-C's.
+#   * shot_noise: kept on IN-C scale (lambda param). This models photon-counting
+#     sensor noise and is physically the right noise model for low-light.
+#
+# Each corruption function signature: (img_u8, param, rng) -> img_u8
+#   img_u8: HxW uint8 grayscale (or HxWx3 if we ever switch to color)
+#   param: float, the continuous severity knob
+#   rng: numpy.random.Generator for stochastic corruptions (ignored otherwise)
+
+# ImageNet-C severity tables (severity 1..5 -> parameter value)
+IMAGENET_C_SEVERITY = {
+    'gaussian_blur':  [1.0, 2.0, 3.0, 4.0, 6.0],    # sigma in pixels
+    'gaussian_noise': [0.08, 0.12, 0.18, 0.26, 0.38], # sigma in [0,1] space
+    'shot_noise':     [60.0, 25.0, 12.0, 5.0, 3.0],   # lambda (LOWER = noisier)
+    'brightness':     [0.8, 0.6, 0.4, 0.25, 0.1],    # multiplicative factor (DARKEN; ours, not IN-C)
+    'contrast':       [0.4, 0.3, 0.2, 0.1, 0.05],    # IN-C: pulls toward image mean
+}
+
+
+def _corrupt_gaussian_blur(img_u8, sigma, rng):
+    """Apply Gaussian blur. sigma=0 is a no-op."""
+    if sigma <= 0:
+        return img_u8
+    # ksize=(0,0) lets OpenCV compute kernel size from sigma
+    return cv2.GaussianBlur(img_u8, (0, 0), sigmaX=float(sigma))
+
+
+def _corrupt_gaussian_noise(img_u8, sigma_01, rng):
+    """Additive Gaussian noise in [0,1] space (ImageNet-C convention).
+    sigma_01=0.1 means std of 0.1 in [0,1] space, i.e., ~25 gray levels."""
+    if sigma_01 <= 0:
+        return img_u8
+    x = img_u8.astype(np.float32) / 255.0
+    noise = rng.normal(0.0, float(sigma_01), size=x.shape).astype(np.float32)
+    x = np.clip(x + noise, 0.0, 1.0)
+    return (x * 255.0).astype(np.uint8)
+
+
+def _corrupt_shot_noise(img_u8, lam, rng):
+    """Poisson (shot) noise. Lower lambda = noisier, matching IN-C convention.
+    Physical model: each pixel intensity x in [0,1] produces Poisson(x*lam)
+    photons, rescaled back. This is the right noise model for low-light sensors."""
+    if lam <= 0 or not np.isfinite(lam):
+        return img_u8
+    x = img_u8.astype(np.float32) / 255.0
+    # rng.poisson can't take a scalar lam with per-pixel mean, so we use
+    # per-pixel lam = x * base_lam
+    sampled = rng.poisson(lam=x * float(lam)).astype(np.float32) / float(lam)
+    x = np.clip(sampled, 0.0, 1.0)
+    return (x * 255.0).astype(np.uint8)
+
+
+def _corrupt_brightness(img_u8, factor, rng):
+    """Multiplicative darkening. factor=1.0 is no-op, factor=0.5 is half brightness.
+    Operates in linear [0,1] space (no gamma correction; TartanAir is rendered).
+    NOTE: This DEVIATES from ImageNet-C, which brightens. VO's failure mode
+    under illumination change is low-light, not overexposure."""
+    if factor == 1.0:
+        return img_u8
+    x = img_u8.astype(np.float32) / 255.0
+    x = np.clip(x * float(factor), 0.0, 1.0)
+    return (x * 255.0).astype(np.uint8)
+
+
+def _corrupt_contrast(img_u8, c, rng):
+    """Reduce contrast by pulling pixels toward image mean (IN-C convention).
+    c=1.0 is no-op, c=0.1 is aggressive contrast reduction."""
+    if c == 1.0:
+        return img_u8
+    x = img_u8.astype(np.float32) / 255.0
+    mean = x.mean()
+    x = np.clip((x - mean) * float(c) + mean, 0.0, 1.0)
+    return (x * 255.0).astype(np.uint8)
+
+
+CORRUPTIONS = {
+    'none':           (None, None),
+    'gaussian_blur':  (_corrupt_gaussian_blur,  'sigma (pixels)'),
+    'gaussian_noise': (_corrupt_gaussian_noise, 'sigma in [0,1] space'),
+    'shot_noise':     (_corrupt_shot_noise,     'lambda (lower=noisier)'),
+    'brightness':     (_corrupt_brightness,     'multiplicative factor (our convention: darken)'),
+    'contrast':       (_corrupt_contrast,       'contrast multiplier (IN-C convention)'),
+}
+
+
+def apply_corruption(img_u8, corruption_name, param, base_seed, frame_idx):
+    """Apply a corruption to a single frame.
+
+    Determinism: each frame gets its own seeded RNG derived from (base_seed, frame_idx),
+    so re-runs reproduce bit-identical frames regardless of --max-frames or iteration order.
+    """
+    if corruption_name == 'none' or corruption_name is None:
+        return img_u8
+    if corruption_name not in CORRUPTIONS:
+        raise ValueError(f"Unknown corruption: {corruption_name}. "
+                         f"Valid: {list(CORRUPTIONS.keys())}")
+    fn, _ = CORRUPTIONS[corruption_name]
+    if fn is None:
+        return img_u8
+    rng = np.random.default_rng(base_seed + frame_idx)
+    return fn(img_u8, param, rng)
 
 
 # === I/O Utilities ===
@@ -185,7 +298,7 @@ def evaluate_trajectory(gt_tum_file, est_tum_file):
 # === VO Pipeline ===
 
 def run_vo(image_dir, max_frames=None, lowe_ratio=0.75, ransac_thresh=1.0,
-           nfeatures=2000):
+           nfeatures=2000, corruption='none', param=None, base_seed=42):
     """Run monocular SIFT VO on sequential images.
 
     Args:
@@ -194,6 +307,9 @@ def run_vo(image_dir, max_frames=None, lowe_ratio=0.75, ransac_thresh=1.0,
         lowe_ratio: Lowe's ratio test threshold
         ransac_thresh: RANSAC inlier threshold in pixels
         nfeatures: Max SIFT features per frame
+        corruption: name from CORRUPTIONS dict ('none' to skip)
+        param: continuous parameter value for the corruption
+        base_seed: RNG seed for stochastic corruptions (per-frame derived)
 
     Returns:
         estimated_poses: list of 4x4 camera-to-world matrices
@@ -209,6 +325,8 @@ def run_vo(image_dir, max_frames=None, lowe_ratio=0.75, ransac_thresh=1.0,
     print(f"Processing {n} frames from {image_dir}")
     print(f"  SIFT nfeatures={nfeatures}, Lowe ratio={lowe_ratio}, "
           f"RANSAC thresh={ransac_thresh}px")
+    if corruption != 'none':
+        print(f"  Corruption: {corruption}, param={param}, base_seed={base_seed}")
 
     # Detector + matcher
     sift = cv2.SIFT_create(nfeatures=nfeatures)
@@ -223,6 +341,7 @@ def run_vo(image_dir, max_frames=None, lowe_ratio=0.75, ransac_thresh=1.0,
     prev_img = cv2.imread(str(images[0]), cv2.IMREAD_GRAYSCALE)
     if prev_img is None:
         raise IOError(f"Failed to read {images[0]}")
+    prev_img = apply_corruption(prev_img, corruption, param, base_seed, frame_idx=0)
     prev_kp, prev_desc = sift.detectAndCompute(prev_img, None)
 
     for i in range(1, n):
@@ -232,6 +351,7 @@ def run_vo(image_dir, max_frames=None, lowe_ratio=0.75, ransac_thresh=1.0,
             print(f"  Frame {i}: failed to read image, skipping")
             estimated_poses.append(T_wc.copy())
             continue
+        curr_img = apply_corruption(curr_img, corruption, param, base_seed, frame_idx=i)
         curr_kp, curr_desc = sift.detectAndCompute(curr_img, None)
 
         m = {
@@ -267,6 +387,7 @@ def run_vo(image_dir, max_frames=None, lowe_ratio=0.75, ransac_thresh=1.0,
         pts_curr = np.float32([curr_kp[g.trainIdx].pt for g in good])
 
         # --- Essential matrix via RANSAC ---
+        cv2.setRNGSeed(42 + i)  # per-frame determinsitic RANSAC
         E, mask_E = cv2.findEssentialMat(
             pts_prev, pts_curr,
             focal=FOCAL, pp=PP,
@@ -355,7 +476,41 @@ def main():
                         help="Lowe's ratio test threshold")
     parser.add_argument("--ransac-thresh", type=float, default=1.0,
                         help="RANSAC inlier threshold (pixels)")
+
+    # --- Corruption / degradation flags ---
+    parser.add_argument("--corruption", default="none",
+                        choices=list(CORRUPTIONS.keys()),
+                        help="Image corruption to apply on read")
+    corruption_level = parser.add_mutually_exclusive_group()
+    corruption_level.add_argument("--param", type=float, default=None,
+                                  help="Continuous corruption parameter "
+                                       "(mutually exclusive with --severity)")
+    corruption_level.add_argument("--severity", type=int, default=None,
+                                  choices=[1, 2, 3, 4, 5],
+                                  help="ImageNet-C severity level 1-5 "
+                                       "(mutually exclusive with --param)")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Base seed for stochastic corruptions "
+                             "(per-frame derived: seed+frame_idx)")
+
     args = parser.parse_args()
+
+    # Resolve corruption parameter: either --param directly, or --severity via IN-C table
+    if args.corruption == 'none':
+        corruption_param = None
+    elif args.severity is not None:
+        if args.corruption not in IMAGENET_C_SEVERITY:
+            print(f"ERROR: --severity requires a corruption with an IN-C severity table. "
+                  f"'{args.corruption}' doesn't have one. Use --param instead.")
+            return 1
+        corruption_param = IMAGENET_C_SEVERITY[args.corruption][args.severity - 1]
+        print(f"Resolved --severity {args.severity} -> param={corruption_param} "
+              f"for corruption={args.corruption}")
+    elif args.param is not None:
+        corruption_param = args.param
+    else:
+        print(f"ERROR: --corruption={args.corruption} requires either --param or --severity")
+        return 1
 
     # Paths
     try:
@@ -375,12 +530,23 @@ def main():
         return 1
 
     results_dir = Path(args.results_dir)
-    results_dir.mkdir(parents=True, exist_ok=True)
 
-    # Tag auto-derivation: sequence ID + any knob that deviates from default.
-    # Extend this dict when new flags are added (e.g. degradation wrapper).
-    # Keeping defaults silent means clean runs hit predictable canonical paths,
-    # while sweeps get self-documenting filenames.
+    # === Build output directory hierarchy ===
+    #
+    # Layout:
+    #   results/{env}_{difficulty}_{seq}/
+    #     gt.tum                              <- shared across all runs on this sequence
+    #     clean/                              <- default-parameter clean baseline
+    #       est.tum, metrics.csv, summary.json, sample_f0100.png
+    #     gaussian_blur/
+    #       blur2/                            <- one subdir per corruption+param combo
+    #         est.tum, metrics.csv, summary.json, sample_f0100.png
+    #     nf1500/                             <- parameter overrides without corruption
+    #       est.tum, ...
+    #
+    # This layout is self-organizing: new runs create new subdirectories without
+    # touching existing results.
+
     DEFAULTS = {
         'nfeatures': 2000,
         'lowe_ratio': 0.75,
@@ -391,19 +557,57 @@ def main():
         'lowe_ratio': 'lr',
         'ransac_thresh': 'rt',
     }
-    tag_parts = [args.env, args.difficulty, args.seq]
+    CORRUPTION_SHORT = {
+        'gaussian_blur':  'blur',
+        'gaussian_noise': 'noise',
+        'shot_noise':     'shot',
+        'brightness':     'bright',
+        'contrast':       'ctr',
+    }
+
+    # Sequence directory: results/{env}_{difficulty}_{seq}/
+    seq_tag = f"{args.env}_{args.difficulty}_{args.seq}"
+    seq_dir = results_dir / seq_tag
+
+    # Run subdirectory: determined by what's non-default
+    run_parts = []
     for knob, default_val in DEFAULTS.items():
         actual = getattr(args, knob)
         if actual != default_val:
-            tag_parts.append(f"{SHORT_NAMES[knob]}{actual}")
-    tag = "_".join(tag_parts)
+            run_parts.append(f"{SHORT_NAMES[knob]}{actual}")
+
+    if args.corruption != 'none':
+        short = CORRUPTION_SHORT.get(args.corruption, args.corruption)
+        param_str = f"{corruption_param:g}"
+        corruption_subdir = f"{short}{param_str}"
+        if run_parts:
+            # Non-default params + corruption: e.g. gaussian_blur/nf1500_blur2
+            run_dir = seq_dir / args.corruption / ("_".join(run_parts) + "_" + corruption_subdir)
+        else:
+            # Default params + corruption: e.g. gaussian_blur/blur2
+            run_dir = seq_dir / args.corruption / corruption_subdir
+    elif run_parts:
+        # Non-default params, no corruption: e.g. nf1500/
+        run_dir = seq_dir / "_".join(run_parts)
+    else:
+        # Everything default: clean baseline
+        run_dir = seq_dir / "clean"
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    # Human-readable tag for console output (not used in file paths)
+    tag = str(run_dir.relative_to(results_dir)).replace('/', '_')
     print(f"Run tag: {tag}")
+    print(f"Output dir: {run_dir}")
 
     # --- Load and convert ground truth ---
+    # GT is shared per sequence — lives at seq_dir/gt.tum, written once.
     print(f"\nLoading ground truth from {pose_file}")
     gt_poses = load_tartanair_gt(pose_file)
-    gt_tum_file = results_dir / f"gt_{tag}.tum"
-    poses_to_tum(gt_poses, gt_tum_file)
+    gt_tum_file = seq_dir / "gt.tum"
+    if not gt_tum_file.exists() or args.max_frames is not None:
+        seq_dir.mkdir(parents=True, exist_ok=True)
+        poses_to_tum(gt_poses, gt_tum_file)
     print(f"  {len(gt_poses)} GT poses -> {gt_tum_file}")
 
     # --- Run VO ---
@@ -414,6 +618,9 @@ def main():
         lowe_ratio=args.lowe_ratio,
         ransac_thresh=args.ransac_thresh,
         nfeatures=args.nfeatures,
+        corruption=args.corruption,
+        param=corruption_param,
+        base_seed=args.seed,
     )
 
     # Truncate GT if needed (--max-frames)
@@ -422,28 +629,25 @@ def main():
         poses_to_tum(gt_poses, gt_tum_file)
 
     # --- Save a sample frame for visual sanity check / paper figures ---
-    # Once degradation is added, this captures what the pipeline *actually saw*,
-    # which is invaluable for post-hoc debugging and figure assembly.
+    # Applies the same corruption the pipeline used, so what's saved is what VO saw.
     try:
         images_sorted = sorted(image_dir.glob("*.png"))
         if args.max_frames is not None:
             images_sorted = images_sorted[:args.max_frames]
         sample_idx = min(100, len(images_sorted) // 2)
         if sample_idx < len(images_sorted):
-            samples_dir = results_dir / "samples"
-            samples_dir.mkdir(exist_ok=True)
             sample_img = cv2.imread(str(images_sorted[sample_idx]),
                                      cv2.IMREAD_GRAYSCALE)
-            # NOTE: once degradation is added, apply it here before writing,
-            # so the saved sample reflects what VO actually processed.
-            sample_path = samples_dir / f"{tag}_f{sample_idx:04d}.png"
+            sample_img = apply_corruption(sample_img, args.corruption,
+                                           corruption_param, args.seed, sample_idx)
+            sample_path = run_dir / f"sample_f{sample_idx:04d}.png"
             cv2.imwrite(str(sample_path), sample_img)
             print(f"  Sample frame -> {sample_path}")
     except Exception as e:
         print(f"  WARNING: sample frame save failed: {e}")
 
     # --- Save trajectories ---
-    est_tum_file = results_dir / f"est_{tag}.tum"
+    est_tum_file = run_dir / "est.tum"
     poses_to_tum(est_poses, est_tum_file)
     print(f"\n  {len(est_poses)} estimated poses -> {est_tum_file}")
 
@@ -506,10 +710,53 @@ def main():
         print(f"  Trajectories saved — run evo manually:")
         print(f"    evo_ape tum {gt_tum_file} {est_tum_file} --align --correct_scale")
 
-    # --- Save per-frame metrics (now includes APE/RPE) ---
-    metrics_file = results_dir / f"metrics_{tag}.csv"
+    # --- Compute per-frame GT translation magnitudes ---
+    # Allows downstream analysis to separate motion-induced from degradation-induced
+    # failures without needing to cross-reference the GT TUM file.
+    for m in metrics:
+        f = m['frame']
+        if f < len(gt_poses) and f >= 1:
+            t_curr = gt_poses[f][:3, 3]
+            t_prev = gt_poses[f - 1][:3, 3]
+            m['gt_translation'] = float(np.linalg.norm(t_curr - t_prev))
+        else:
+            m['gt_translation'] = None
+
+    # --- Save per-frame metrics (now includes APE/RPE/gt_translation) ---
+    metrics_file = run_dir / "metrics.csv"
     save_metrics(metrics, metrics_file)
     print(f"\n  Per-frame metrics -> {metrics_file}")
+
+    # --- Keypoint statistics ---
+    kp_counts = [m['kp_curr'] for m in metrics]
+    kp_stats = {
+        'mean': round(float(np.mean(kp_counts)), 1),
+        'median': round(float(np.median(kp_counts)), 1),
+        'min': int(np.min(kp_counts)),
+        'max': int(np.max(kp_counts)),
+    }
+
+    # --- RPE on ok-frames only (avoids held-pose contamination) ---
+    rpe_ok_stats = None
+    ok_rpes = [m['rpe'] for m in metrics
+               if m['status'] == 'ok' and m.get('rpe') is not None]
+    if ok_rpes:
+        ok_rpes_arr = np.array(ok_rpes)
+        rpe_ok_stats = {
+            'mean': round(float(ok_rpes_arr.mean()), 6),
+            'median': round(float(np.median(ok_rpes_arr)), 6),
+            'rmse': round(float(np.sqrt((ok_rpes_arr**2).mean())), 6),
+            'std': round(float(ok_rpes_arr.std()), 6),
+            'min': round(float(ok_rpes_arr.min()), 6),
+            'max': round(float(ok_rpes_arr.max()), 6),
+            'n_frames': len(ok_rpes),
+            '_note': 'RPE-1 computed only on frames with status=ok; '
+                     'avoids held-pose zeros contaminating the mean',
+        }
+        print(f"\n  RPE-1 (ok frames only, n={len(ok_rpes)}):")
+        print(f"    mean:   {rpe_ok_stats['mean']:.4f} m")
+        print(f"    median: {rpe_ok_stats['median']:.4f} m")
+        print(f"    rmse:   {rpe_ok_stats['rmse']:.4f} m")
 
     # --- Save summary JSON ---
     summary = {
@@ -524,22 +771,35 @@ def main():
             'lowe_ratio': args.lowe_ratio,
             'ransac_thresh': args.ransac_thresh,
         },
+        'degradation': {
+            'corruption': args.corruption,
+            'param': corruption_param,
+            'severity': args.severity,  # None if --param was used directly
+            'seed': args.seed,
+            'reference': 'Hendrycks & Dietterich 2019 (ImageNet-C)',
+            'notes': 'brightness deviates from IN-C (darkens, not brightens). '
+                     'Applied in float [0,1] space, clipped, cast to uint8. '
+                     'Per-frame RNG: seed + frame_idx for determinism.',
+        },
         'pipeline': {
             'ok_frames': ok_count,
             'failed_frames': fail_count,
             'failure_rate': round(fail_count / len(metrics), 4) if metrics else 0,
             'avg_inliers': round(avg_inliers, 1),
             'avg_inlier_ratio': round(avg_ratio, 4),
+            'kp_curr': kp_stats,
         },
     }
     if ape_stats is not None:
         summary['ape'] = {k: round(v, 6) for k, v in ape_stats.items()}
         summary['rpe'] = {k: round(v, 6) for k, v in rpe_stats.items()}
+    if rpe_ok_stats is not None:
+        summary['rpe_ok'] = rpe_ok_stats
     if rpe200_stats is not None:
         summary['rpe200'] = {k: round(v, 6) for k, v in rpe200_stats.items()}
         summary['rpe200']['_note'] = "per-200-frame translational drift in meters; see TartanAir paper (Wang 2020)"
 
-    summary_file = results_dir / f"summary_{tag}.json"
+    summary_file = run_dir / "summary.json"
     with open(summary_file, 'w') as f:
         json.dump(summary, f, indent=2)
     print(f"  Summary -> {summary_file}")
