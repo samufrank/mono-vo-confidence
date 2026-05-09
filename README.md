@@ -1,48 +1,41 @@
 # mono-vo-confidence
 
-Confidence-aware failure detection for monocular visual odometry on TartanAir.
+Confidence-aware failure detection for monocular visual odometry with learned features (SuperPoint + LightGlue).
 
 ## What this is
 
-A monocular VO pipeline built to study whether per-frame confidence signals from the feature matching stage can predict trajectory failure before it happens. The setup compares classical features (SIFT) against learned features (SuperPoint + LightGlue), subjects both to controlled photometric degradation (blur, noise, brightness), and measures whether internal matcher confidence and geometric diagnostics drop *before* pose error spikes.
+A monocular VO pipeline instrumented to study whether per-frame confidence signals from the feature matching stage can predict trajectory failure, and whether adaptive responses can improve trajectory accuracy when failure is detected. The system compares classical features (SIFT) against learned features (SuperPoint + LightGlue), subjects both to controlled photometric degradation (blur, noise, brightness), and evaluates a hysteresis-based failure detector with translation attenuation response.
 
-The research question is failure detection layered on top of a learned-feature VO pipeline, not switching between frontends. Learned features are generally better; the interesting problem is recognizing when even the good frontend is struggling.
+The research question is failure detection and response layered on top of a learned-feature VO pipeline, not switching between frontends.
 
-## Status
+## Key results
 
-Week 5 complete. Both frontends characterized across three environments under three corruption types. Per-frame signal predictivity analyzed with multiple methodological controls. Detector design specified; implementation pending.
+**Primary result:** Translation attenuation (α=0.5) during detected failure improved ATE in 125 of 156 degraded TartanAir runs (80%), with a mean reduction of −0.27 m. In the low-failure-rate regime (0–5%), 95 of 97 runs improved (97.9%).
 
-**Clean baselines:**
+**LightGlue signal contribution:** Adding LightGlue matchability signals improved detection recall by +9.9 percentage points on noise-corrupted sequences (+29.7 pp at extreme noise), with no precision loss. Blur and brightness failures are purely geometric — LightGlue signals are correctly inactive.
 
-| Sequence | Frames | SIFT Fail% | SP Fail% | SIFT ATE (m) | SP ATE (m) |
-|----------|--------|-----------|----------|--------------|------------|
-| Hospital Easy P000 | 562 | 16.2% | 5.0% | 3.07 | 0.79 |
-| Neighborhood Easy P000 | 4203 | 17.2% | 5.1% | 19.18 | 10.82 |
-| Japanese Alley Easy P001 | 1057 | 20.2% | 2.5% | 4.23 | 3.76 |
+**Zero-cost monitoring:** The detector improved all six clean baselines (up to −1.52 m on Neighborhood Hard), confirming no monitoring-vs-accuracy tradeoff.
 
-**Degradation sweep coverage:** All three sequences × both frontends × three corruption types (Gaussian blur 14 points, Gaussian noise 7 points, brightness 5 points). ~162 sweep runs total.
-
-**Headline finding:** SP+LightGlue degrades more gracefully than SIFT under blur across all environments. At σ=6 blur, SP failure rate stays ≤16% while SIFT failure rate climbs to 45-74%. Under noise both frontends collapse but SP delays the collapse by ~3 severity steps. Under brightness reduction SP barely degrades.
-
-**Per-frame predictivity:** Pose temporal direction-deviation (`pose_t_dev_deg`) with rolling-mean windowing achieves AUC ~0.92 on SP for blur and brightness, ~0.88 for noise. Multi-signal logistic regression is comparable but doesn't substantially beat the single windowed signal under honest evaluation (block CV, leave-one-sequence-out CV). LightGlue's named confidence signals (matchability, early-exit) are near-perfect predictors of insufficient-matches failures specifically, complementing pose temporal consistency for chirality failures.
-
-Pipeline is deterministic (`cv2.setRNGSeed`, `cv2.setNumThreads(1)`, per-frame reseeding, `cudnn.deterministic=True` for SP) and logs per-frame matching stats, LightGlue internal signals, match spatial entropy, pose temporal consistency, APE, RPE, GT translation magnitude, and wall-clock timing.
-
-Next: hysteresis detector implementation and trajectory evaluation.
+**Generalization:** The detector architecture is specific to SuperPoint's clustered chirality failure pattern. Applying it to SIFT improved only 24 of 78 runs.
 
 ## Repo layout
 
 ```
 src/
-  vo_pipeline.py                              Pipeline supporting SIFT and SP+LightGlue
+  vo_pipeline.py                              VO pipeline supporting SIFT and SP+LightGlue
                                               with ImageNet-C-aligned corruption module
+  apply_detector.py                           Post-processing failure detector + response strategies
+                                              (the main contribution)
 scripts/
-  run_sweep.py                                Unified per-frontend degradation sweep runner
+  run_sweep.py                                Per-frontend degradation sweep runner
   analyze_sweep.py                            Single-frontend deep dive
+  analyze_detector_sweep.py                   Detector sweep comparison and breakdown
+  compare_detection_quality.py                Approach 1 vs 2 detection quality (LG contribution)
   compare_frontends.py                        SIFT vs SP on one sequence
   compare_environments.py                     Cross-environment overlay
   compare_ok_intersection.py                  Frame-level ok-set intersection
-  analyze_signal_predictivity.py              Initial per-frame signal AUC + lead time
+  generate_qualitative_figures.py             Professor-requested qualitative figures
+  analyze_signal_predictivity.py              Per-frame signal AUC + lead time
   analyze_signal_predictivity_extended.py     Five follow-up tests
   analyze_signal_predictivity_gaps.py         Eleven gap-closure tests
   analyze_signal_predictivity_verification.py Causal-windowing + block-CV verification
@@ -51,9 +44,11 @@ scripts/
   verify_tartanair.py                         Dataset verification
 config/
   tartanair_config.yaml                       Dataset paths and run parameters
-data/                                          TartanAir symlink (gitignored)
+  detector_thresholds_superpoint.json         Calibrated SP detector thresholds (6-env pool)
+  detector_thresholds_sift.json               Calibrated SIFT detector thresholds
+data/                                          TartanAir symlink + iPhone footage (gitignored)
 results/                                       Hierarchical output (gitignored, regenerable)
-analysis/                                      Sweep + predictivity analysis (gitignored, regenerable)
+analysis/                                      Sweep + detector analysis (gitignored, regenerable)
 logs/                                          Sweep run logs (gitignored)
 tartanair_tools/                               Upstream TartanAir eval code (gitignored)
 ```
@@ -75,117 +70,102 @@ bash scripts/download_tartanair.sh
 python scripts/verify_tartanair.py
 ```
 
-The download script symlinks TartanAir to `data/tartanair/` from wherever it was actually stored. Adjust the target path in the script before running.
-
 ## Usage
 
-### Run VO on a TartanAir sequence
+### Run VO pipeline
 
-```
-# SIFT frontend, clean
-python src/vo_pipeline.py --env hospital --difficulty Easy --seq P000
+```bash
+# SuperPoint + LightGlue on TartanAir
+python src/vo_pipeline.py --env hospital --difficulty Easy --seq P000 --frontend superpoint
 
-# SuperPoint + LightGlue frontend, clean
-python src/vo_pipeline.py --env hospital --difficulty Easy --seq P000 \
-    --frontend superpoint
-
-# With degradation (continuous parameter)
+# With degradation
 python src/vo_pipeline.py --env hospital --difficulty Easy --seq P000 \
     --frontend superpoint --corruption gaussian_blur --param 2.0
 
-# With ImageNet-C severity level (1-5)
-python src/vo_pipeline.py --env hospital --difficulty Easy --seq P000 \
-    --corruption gaussian_noise --severity 3
+# On custom video/images
+python src/vo_pipeline.py --input path/to/video.mp4 --tag my_sequence \
+    --frontend superpoint --no-gt --fx 1325 --fy 1325 --cx 960 --cy 540
 ```
 
-Available corruptions: `gaussian_blur`, `gaussian_noise`, `shot_noise`, `brightness`, `contrast`. Parameters follow ImageNet-C conventions (Hendrycks & Dietterich, ICLR 2019), with brightness deviating to model dimming rather than brightening.
+### Run degradation sweep
 
-### Run on custom video or image directory
-
-```
-python src/vo_pipeline.py --input path/to/video.mp4 --tag iphone_clip_a \
-    --frontend superpoint --no-gt \
-    --fx 1450 --fy 1450 --cx 960 --cy 540
-```
-
-### Sweep one (sequence, frontend) across all corruption types
-
-```
+```bash
 python scripts/run_sweep.py --env hospital --difficulty Easy --seq P000 \
     --frontend superpoint --include-clean
 ```
 
-Resumable: skips runs whose `summary.json` already exists. Use `--force` to re-run anyway.
+### Apply failure detector
 
-### Analyze sweeps
+```bash
+# Calibrate thresholds from clean baselines
+python src/apply_detector.py --part calibrate --frontend superpoint
 
+# Single-run detection + trajectory recomputation
+python src/apply_detector.py --part detect --frontend superpoint \
+    --env hospital_Easy_P000 --corruption gaussian_blur --param blur3 \
+    --lg_stop_thresh 0 --A_lgfm 0.15 --B_lgfm 0.30 --thresh_matches 20 --M_exit 3 \
+    --response attenuate --alpha 0.5
+
+# Full sweep across all environments and corruptions
+python src/apply_detector.py --part sweep --frontend superpoint \
+    --lg_stop_thresh 0 --A_lgfm 0.15 --B_lgfm 0.30 --thresh_matches 20 --M_exit 3 \
+    --response attenuate --alpha 0.5
 ```
-# Single-frontend deep dive
-python scripts/analyze_sweep.py --env hospital --difficulty Easy --seq P000 \
-    --corruption gaussian_blur
 
-# Cross-frontend on one sequence
-python scripts/compare_frontends.py --seq hospital_Easy_P000
+Available response strategies: `hold`, `selective`, `attenuate`, `interpolate`, `constvel`, `median`, `adaptive`, `trigger_specific`.
 
-# Cross-environment overlay
-python scripts/compare_environments.py
+### Analyze results
 
-# Per-frame signal predictivity
-python scripts/analyze_signal_predictivity.py
-python scripts/analyze_signal_predictivity_extended.py
-python scripts/analyze_signal_predictivity_gaps.py
-python scripts/analyze_signal_predictivity_verification.py
+```bash
+# Compare all detector sweeps
+python scripts/analyze_detector_sweep.py --compare
+
+# LightGlue contribution analysis (Approach 1 vs 2)
+python scripts/compare_detection_quality.py \
+    --ap1 analysis/detector_sweep_superpoint_approach1_attenuate_a0.5/sweep_summary.csv \
+    --ap2 analysis/detector_sweep_superpoint_approach2_attenuate_a0.5/sweep_summary.csv
+
+# Generate qualitative figures
+python scripts/generate_qualitative_figures.py \
+    --frames-dir data/iphone/seq3_skip3 \
+    --metrics results/iphone_seq3_skip3/superpoint/clean/detector_metrics.csv
 ```
 
 ## Output structure
 
-Results self-organize into a hierarchy:
-
 ```
 results/
   hospital_Easy_P000/
-    gt.tum                                          Shared ground truth (one per sequence)
-    sift/
-      clean/                                        est.tum, metrics.csv, summary.json, sample_f*.png
-      gaussian_blur/blur2/                          ...
-      gaussian_blur/blur6/                          ...
-      gaussian_noise/noise0.18/                     ...
-      brightness/bright0.4/                         ...
+    gt.tum                                   Ground truth (one per sequence)
     superpoint/
-      clean/                                        ...
-      gaussian_blur/blur2/                          ...
-      ...
+      clean/                                 est.tum, metrics.csv, summary.json
+        detector_metrics.csv                 Metrics + detector state columns
+        est_detector.tum                     Recomputed trajectory
+      gaussian_blur/blur2/                   ...
+      gaussian_noise/noise0.18/              ...
+analysis/
+  detector_sweep_superpoint_approach1_attenuate_a0.5/
+    sweep_summary.csv                        156-run primary result
+  lg_contribution/
+    recall_by_severity.png                   LG detection quality figure
+    ap1_vs_ap2_merged.csv                    Merged comparison data
+  qualitative_figures/
+    confidence_comparison.png                NORMAL vs DEGRADED frame comparison
+    signal_trace.png                         Signal trace with detector state
+    pipeline_intermediates.png               Raw → keypoints → matches
 ```
 
-Per-frame metrics CSV columns (both frontends):
-`frame, kp_prev, kp_curr, matches, inliers, inlier_ratio, status, time_ms, match_entropy_4x4, pose_R_angle_deg, pose_R_dev_deg, pose_t_dev_deg, ape, rpe, gt_translation`
+## Dataset notes
 
-SuperPoint runs add LightGlue internal signals:
-`lg_kp0, lg_kp1, lg_n_matches, lg_score_mean, lg_score_median, lg_score_p25, lg_score_p75, lg_score_std, lg_score_min, lg_frac_matched0, lg_frac_matched1, lg_match0_mean, lg_match1_mean, lg_stop, lg_prune0_mean, lg_prune1_mean, lg_infer_ms`
+TartanAir V1 intrinsics (640×480): `fx=fy=320, cx=320, cy=240`. Poses are NED: `tx ty tz qx qy qz qw`.
 
-Summary JSON includes: sequence info, intrinsics, pipeline parameters, degradation specification, pipeline stats (ok/failed/rate, inlier stats, keypoint stats), APE, RPE, RPE-ok (successful frames only), RPE-200 (TartanAir convention), match entropy aggregates, pose temporal aggregates. SP runs additionally include LightGlue config and aggregate signal stats.
-
-## Dataset convention notes
-
-TartanAir V1 intrinsics are fixed across all sequences (640×480):
-
-```
-K = [[320,   0, 320],
-     [  0, 320, 240],
-     [  0,   0,   1]]
-```
-
-Pose files store camera-to-world transforms in NED world coordinates: `tx ty tz qx qy qz qw`.
-
-Easy vs Hard refers to camera motion aggressiveness, not image quality. Empirically, Easy trajectories produce higher frame-level failure rates in this pipeline due to more near-zero-translation segments that trigger chirality ambiguity in the essential matrix recovery. Image degradation comes from synthetic augmentation applied on top of clean sequences.
+Easy vs Hard refers to camera motion aggressiveness, not image quality. Empirically, Easy trajectories have higher clean failure rates due to more near-zero-translation segments.
 
 ## References
 
-- Bamdad et al., 2025. SELM-SLAM3. arXiv:2510.20549
+- Bamdad et al., 2025. SELM-SLAM3
 - DeTone et al., 2018. SuperPoint
 - Lindenberger et al., 2023. LightGlue
 - Wang et al., 2020. TartanAir
 - Campos et al., 2021. ORB-SLAM3
-- Hendrycks & Dietterich, 2019. ImageNet-C (ICLR 2019)
-- Sarlin et al., 2020. SuperGlue
-- Liu et al., 2021. MBA-VO
+- Hendrycks & Dietterich, 2019. ImageNet-C

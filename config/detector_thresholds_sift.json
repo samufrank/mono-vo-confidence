@@ -1,0 +1,12 @@
+{
+  "W": 5,
+  "A_t": 80.30597713583454,
+  "B_t": 27.34645894509526,
+  "N_enter": 3,
+  "M_exit": 5,
+  "A_lgfm": 0.3,
+  "B_lgfm": 0.5,
+  "THRESH_MATCHES": 30,
+  "LG_STOP_THRESH": 4,
+  "LG_STOP_N": 3
+}
